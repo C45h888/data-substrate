@@ -52,4 +52,28 @@ for key,columns in tables.items():
   filt=and_filter(scope,base_filters[name])
   meta('pg_create_select_permission',{'source':'default','table':{'schema':schema,'name':name},'role':role,'permission':{'columns':columns,'filter':filt,'limit':100,'allow_aggregations':False}})
 print('STAGE_METADATA=APPLIED; tables='+str(len(tables))+'; roles=client_public,user,service_reader; mutations=none')
+# service_writer: project-bound content writes for service credentials.
+# Campaigns included (owner decision); campaign_progress is a view (read-only).
+writer_tables=['events','galleries','gallery_images','static_pages','campaigns']
+import urllib.request as _u, urllib.error as _e
+def _export2():
+ req=_u.Request(BASE+'/v1/metadata',data=json.dumps({'type':'export_metadata','args':{}}).encode(),headers={'Content-Type':'application/json','x-hasura-admin-secret':secret})
+ with _u.urlopen(req,timeout=30) as res:return json.load(res)
+exw=_export2()
+for s in exw.get('sources',[]):
+ if s['name']!='default':continue
+ for t in s.get('tables',[]):
+  sch,name=t['table'].get('schema'),t['table'].get('name')
+  if sch!='public' or name not in writer_tables:continue
+  for perm_key,drop_op in (('select_permissions','pg_drop_select_permission'),('insert_permissions','pg_drop_insert_permission'),('update_permissions','pg_drop_update_permission')):
+   if any(p.get('role')=='service_writer' for p in t.get(perm_key,[])):
+    meta(drop_op,{'source':'default','table':{'schema':'public','name':name},'role':'service_writer'})
+for name in writer_tables:
+ cols=tables['public.'+name]
+ scope={'project_id':{'_eq':'X-Hasura-Project-Id'}}
+ base=and_filter(scope,base_filters[name])
+ meta('pg_create_select_permission',{'source':'default','table':{'schema':'public','name':name},'role':'service_writer','permission':{'columns':cols,'filter':base,'limit':100,'allow_aggregations':False}})
+ meta('pg_create_insert_permission',{'source':'default','table':{'schema':'public','name':name},'role':'service_writer','permission':{'columns':cols,'check':scope,'set':{'project_id':'x-hasura-project-id'}}})
+ meta('pg_create_update_permission',{'source':'default','table':{'schema':'public','name':name},'role':'service_writer','permission':{'columns':cols,'filter':scope,'check':scope}})
+print('STAGE_METADATA_WRITER=APPLIED; role=service_writer; tables='+','.join(writer_tables))
 

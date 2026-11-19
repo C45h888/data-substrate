@@ -69,5 +69,39 @@ for (schema,name),cols in tables.items():
  for role in ['client_public','user','service_reader']:
   meta('pg_create_select_permission',{'source':'default','table':{'schema':schema,'name':name},'role':role,'permission':{'columns':cols,'filter':filt(role,name),'limit':100,'allow_aggregations':False}})
 print('LIVE_METADATA=APPLIED; safe_tables=6; roles=client_public,user,service_reader; writes=none')
+# service_writer: project-bound content writes for service credentials.
+# Campaigns included (owner decision); campaign_progress is a view (read-only).
+# Insert binds project_id from the session preset so caller values cannot win;
+# updates cover the full curated column set, always fenced by project scope.
+writer_tables=['events','galleries','gallery_images','static_pages','campaigns']
+# Preflight: every NOT NULL column without a default on writer tables must be
+# covered by the insert column list (project_id arrives via preset). Abort on
+# surprise instead of widening permissions to compensate.
+need_sql="SELECT table_name,column_name FROM information_schema.columns WHERE table_schema='public' AND table_name IN ('events','galleries','gallery_images','static_pages','campaigns') AND is_nullable='NO' AND column_default IS NULL"
+need=subprocess.run(['docker','compose','exec','-T','postgres','psql','-v','ON_ERROR_STOP=1','-U','postgres','-d','appdb','-Atc',need_sql],cwd=ROOT,capture_output=True,text=True,check=True)
+uncovered=[]
+for line in need.stdout.strip().splitlines():
+ if not line.strip():continue
+ t,c=line.split('|')
+ if c not in dict(tables)[('public',t)]+['project_id']:uncovered.append(t+'.'+c)
+if uncovered:
+ print('LIVE_METADATA_PREFLIGHT_FAILED; uncovered NOT NULL columns: '+','.join(uncovered));raise SystemExit(2)
+def writer_scope():return {'project_id':{'_eq':'X-Hasura-Project-Id'}}
+exw=call('/v1/metadata',{'type':'export_metadata','args':{}})
+for s in exw.get('sources',[]):
+ if s['name']!='default':continue
+ for t in s.get('tables',[]):
+  name=t['table'].get('name')
+  if t['table'].get('schema')!='public' or name not in writer_tables:continue
+  for perm_key,drop_op in (('select_permissions','pg_drop_select_permission'),('insert_permissions','pg_drop_insert_permission'),('update_permissions','pg_drop_update_permission')):
+   if any(p.get('role')=='service_writer' for p in t.get(perm_key,[])):
+    meta(drop_op,{'source':'default','table':{'schema':'public','name':name},'role':'service_writer'})
+for name in writer_tables:
+ cols=dict(tables)[('public',name)]
+ meta('pg_create_select_permission',{'source':'default','table':{'schema':'public','name':name},'role':'service_writer','permission':{'columns':cols,'filter':filt('service_reader',name),'limit':100,'allow_aggregations':False}})
+ meta('pg_create_insert_permission',{'source':'default','table':{'schema':'public','name':name},'role':'service_writer','permission':{'columns':cols,'check':writer_scope(),'set':{'project_id':'x-hasura-project-id'}}})
+ meta('pg_create_update_permission',{'source':'default','table':{'schema':'public','name':name},'role':'service_writer','permission':{'columns':cols,'filter':writer_scope(),'check':writer_scope()}})
+print('LIVE_METADATA_WRITER=APPLIED; role=service_writer; tables='+','.join(writer_tables))
+print('LIVE_METADATA=APPLIED; safe_tables=6; roles=client_public,user,service_reader,service_writer; writes=service_writer-scoped')
 print('OWNER_PROJECT_MEMBERSHIP=ACTIVE; access=read-only Hasura role')
 

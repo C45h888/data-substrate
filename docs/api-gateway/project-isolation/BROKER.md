@@ -109,6 +109,10 @@ Hasura permissions. Fail closed if a verifier or database is unavailable.
    additive migration, and verify its grants.
 2. Deploy the broker without switching Hasura authentication. Verify its
    health, key exchange, expiry, and revocation against a staging project.
+   Inspect live column defaults (the metadata script preflights this),
+   apply the service_writer permissions, and run the writer probe matrix
+   (in-project allowed; cross-project, wrong-role, financial-table, and
+   preset-override writes all denied).
 3. Configure Hasura CE to use the POST auth hook, then verify public, service,
    and existing Nhost user JWTs plus negative cross-project and sensitive-table
    probes. Revert the Hasura auth-hook settings if any existing user-token probe
@@ -117,3 +121,37 @@ Hasura permissions. Fail closed if a verifier or database is unavailable.
 
 The existing Laravel Razorpay checkout endpoint remains the owner of checkout
 and payment writes. Hasura roles do not receive financial-table mutations.
+
+## Scoped write path (service_writer)
+
+`service_write` scope mints the `service_writer` Hasura role (broker binding
+unchanged). The role holds select/insert/update on exactly five tables —
+`events`, `galleries`, `gallery_images`, `static_pages`, `campaigns` — each
+fenced by a `project_id` check, with inserts presetting `project_id` from the
+`x-hasura-project-id` session variable so caller values cannot win. Updates
+cover the full curated column set, always project-fenced. `campaign_progress`
+is a view (read-only). Financial and admin tables are unwritable by every
+client role; payment/donation/receipt writes stay in Laravel permanently.
+The live script preflights NOT NULL-without-default columns and aborts instead
+of widening permissions on surprise.
+
+## Residual risk (named explicitly, no RLS by design)
+
+Postgres RLS is deferred to Tier 3. Until then the database trusts the Hasura
+layer: anyone holding `GRAPHQL_ADMIN_SECRET` (or a direct Postgres role)
+bypasses project isolation. Accepted only while WireGuard/loopback-only binds,
+least-privilege client writes (service_writer content set above), and
+server-side secrets hold.
+
+## Storage bounds (canary as a scheduled sidecar)
+
+MinIO on the dedicated VPS volume is the fundamental object store; the
+Storage service and Hasura metadata already point at it over the shared
+network. Access stays `user`-role only (human uploads through Auth JWTs,
+membership-scoped buckets, uploader ownership enforced). Machine credentials
+hold no storage permissions in any scope — service content writes go through
+Hasura table permissions and may only reference objects already in a project
+bucket. The canary is a scheduled sidecar (`canary/`, profile `storage`): staging round-trips every
+5 minutes, production writes hourly, each under a unique prefix with guaranteed cleanup, running VPS-local
+as a dedicated Auth user. Two consecutive per-tier failures flip its `/healthz` to 503 and every step
+appends to `platform.storage_canary_runs` (migration 006).

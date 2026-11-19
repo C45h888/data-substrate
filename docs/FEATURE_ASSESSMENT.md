@@ -32,15 +32,17 @@ record — nothing here has been deployed.
 |---|---|---|
 | 1 | Token lifecycle: revocation latency = TTL (bounded), clock-skew, expired/tampered/wrong-env rejection matrix | Partially started: expired/tampered/wrong-project/revoked tests now scripted in `broker/test_app.py` (see that file for the living count, now 16+ and growing). Full section-2 matrix → rerunnable execution-log script still open |
 | 2 | Key management & rotation: mode-600 keys, JWKS, kid-overlap rotation, compromise procedure | Open. Keys are owner-placed (standing rule 4); rotation procedure not yet written |
-| 3 | Scope vocabulary enumerated 1:1 to Hasura roles | Done in `migrations/005-credential-scopes.sql` + `broker/app.py` + `scripts/create-project-api-key.py`: strict families `public={public_read}`→`client_public`, `service={service_read[,service_write]}`→`service_reader/service_writer`; enforced at issuance, exchange, and hook with downgrade-only inside a family. No credential-management HTTP endpoint by design (operator script only, no admin secret). Covered by 16 tests including cross-family mint/hook forgery and Nhost-role confinement. Hasura `service_writer` insert/update permissions are the next metadata change |
+| 3 | Scope vocabulary enumerated 1:1 to Hasura roles | Done in `migrations/005-credential-scopes.sql` + `broker/app.py` + `scripts/create-project-api-key.py`: strict families `public={public_read}`→`client_public`, `service={service_read[,service_write]}`→`service_reader/service_writer`; enforced at issuance, exchange, and hook with downgrade-only inside a family. No credential-management HTTP endpoint by design (operator script only, no admin secret). Covered by the broker suite plus `broker/test_writer_scope.py`. Hasura `service_writer` insert/update permissions are drafted in `apply-live-metadata.py`/`apply-stage-metadata.py` (content tables + campaigns, project-fenced, insert preset, live preflight on column defaults) and await the VPS rollout gate |
 | 4 | Isolation test suite as code → execution log | Partially (unit level done this change set); staged end-to-end negative matrix against a live stack is open |
 | 5 | Hook failure-mode proof (broker down → Hasura denies) + client behavior doc | Open. `depends_on: service_healthy` plus hook 503 path makes Hasura deny, but a staged proof is required |
 
 ## Tier 3 — Parity (later phases)
 
-Not started, by design: Postgres RLS backstop, user-facing account surface,
-self-service credential portal, storage signed-upload/quota/inventory parity,
+Mostly not started, by design: Postgres RLS backstop, user-facing account surface,
+self-service credential portal, storage signed-upload/quota parity,
 write-path authorization decision, observability metrics + deny-spike alerting.
+Storage inventory/verification moved up: the canary sidecar (`canary/`, migration 006)
+is drafted locally and awaits the VPS rollout gate; signed URLs and quotas stay deferred.
 
 ## Deliberately out of scope (owner decisions, retired)
 

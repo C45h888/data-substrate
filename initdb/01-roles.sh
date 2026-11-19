@@ -40,6 +40,18 @@ WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'nhost_broker')
 SELECT format('GRANT CONNECT ON DATABASE %I TO nhost_broker', :'broker_database') \gexec
 EOSQL3
 fi
+# Write-only runtime identity for the storage canary prober.
+if [ -n "${CANARY_DB_PASSWORD:-}" ]; then
+psql -v ON_ERROR_STOP=1 -v canary_password="$CANARY_DB_PASSWORD" -v canary_database="$POSTGRES_DB" --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<'EOSQL4'
+SELECT format(
+  'CREATE ROLE canary_prober LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD %L',
+  :'canary_password'
+)
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'canary_prober')
+\gexec
+SELECT format('GRANT CONNECT ON DATABASE %I TO canary_prober', :'canary_database') \gexec
+EOSQL4
+fi
 # Phase B+: Nhost platform admin role (guarded; runs on fresh volumes and is idempotent)
 if [ -n "${HASURA_ADMIN_USER:-}" ]; then
 psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<EOSQL2

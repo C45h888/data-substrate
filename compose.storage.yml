@@ -68,3 +68,55 @@ services:
       - nhost-kamesh-net
     profiles:
       - storage
+
+  canary-prober:
+    build:
+      context: ./canary
+    container_name: nhost-kamesh-canary-prober-1
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${CANARY_PORT_HOST:-8092}:8000"
+    environment:
+      CANARY_DATABASE_URL: postgresql://canary_prober:${CANARY_DB_PASSWORD:?Set CANARY_DB_PASSWORD in .env}@postgres:5432/${POSTGRES_DB}
+      CANARY_AUTH_URL: http://auth:4000/v1
+      CANARY_STORAGE_URL: http://storage:5000
+      CANARY_S3_ENDPOINT: http://minio:9000
+      CANARY_S3_ACCESS_KEY: ${STORAGE_ACCESS_KEY:?Set STORAGE_ACCESS_KEY in .env}
+      CANARY_S3_SECRET_KEY: ${STORAGE_SECRET_KEY:?Set STORAGE_SECRET_KEY in .env}
+      CANARY_S3_BUCKET: nhost
+      CANARY_AUTH_EMAIL: ${CANARY_AUTH_EMAIL:?Set CANARY_AUTH_EMAIL in .env}
+      CANARY_AUTH_PASSWORD: ${CANARY_AUTH_PASSWORD:?Set CANARY_AUTH_PASSWORD in .env}
+      CANARY_STAGING_BUCKET: ${CANARY_STAGING_BUCKET:-vg-staging}
+      CANARY_PROD_BUCKET: ${CANARY_PROD_BUCKET:-vg-production}
+      CANARY_STAGING_SECONDS: ${CANARY_STAGING_SECONDS:-300}
+      CANARY_PROD_SECONDS: ${CANARY_PROD_SECONDS:-3600}
+    user: "10002:10002"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    cpus: 0.25
+    depends_on:
+      postgres:
+        condition: service_healthy
+      storage:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/healthz', timeout=2).read()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - nhost-kamesh-net
+    profiles:
+      - storage
