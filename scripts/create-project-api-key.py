@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""Create/revoke project credentials; requires a privileged DSN only at run time.
+"""Create/revoke project credentials through the broker key lifecycle service.
 
-Issuance is operator-only by design. There is no HTTP credential-management
-endpoint and no admin secret: the only way to create or revoke a credential
-is this script with a privileged DSN in an operator shell. The broker's
-HTTP surface is exchange (/v1/token) plus the internal auth hook.
+The CLI is the operator-facing adapter. It requires a privileged DSN only at
+run time and performs no direct credential SQL itself.
 """
 import argparse
-import hashlib
 import os
-import secrets
 import sys
+from datetime import datetime
 
-import psycopg
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from broker.keys.errors import CredentialDenied, CredentialNotFound
+from broker.keys.models import CredentialPrincipal, CredentialRequest
+from broker.keys.repository import PostgresKeyLifecycleRepository
+from broker.keys.service import KeyLifecycleService
+
 
 
 def main() -> int:
@@ -21,6 +24,10 @@ def main() -> int:
     action.add_argument("--create", choices=("public", "service"))
     action.add_argument("--revoke", metavar="CREDENTIAL_ID")
     parser.add_argument("--project-id")
+    parser.add_argument("--created-by-user-id", help="Nhost user UUID taking ownership")
+    parser.add_argument("--membership-role", default="owner", choices=("owner", "member", "read_only"))
+    parser.add_argument("--name")
+    parser.add_argument("--expires-at", help="ISO-8601 timestamp; omit for no expiry")
     parser.add_argument(
         "--scopes",
         default=None,
@@ -32,57 +39,45 @@ def main() -> int:
         print("BROKER_KEY_ADMIN_DATABASE_URL must be supplied in the operator environment.", file=sys.stderr)
         return 2
 
-    with psycopg.connect(dsn) as conn:
+    if not args.created_by_user_id:
+        parser.error("--created-by-user-id is required")
+    if args.create and not args.project_id:
+        parser.error("--project-id is required with --create")
+
+    principal = CredentialPrincipal(args.created_by_user_id, args.membership_role)
+    service = KeyLifecycleService(PostgresKeyLifecycleRepository(dsn))
+    try:
         if args.revoke:
-            changed = conn.execute(
-                """UPDATE platform.api_credentials
-                   SET status='revoked', revoked_at=now()
-                   WHERE credential_id=%s AND status='active'""",
-                (args.revoke,),
-            ).rowcount
-            if changed != 1:
-                print("REVOKE=NO_CHANGE")
-                return 1
+            service.revoke(args.revoke, principal, authorization_source="operator")
             print("REVOKE=OK; existing tokens are rejected by the auth hook.")
             return 0
 
-        if not args.project_id:
-            parser.error("--project-id is required with --create")
-        project = conn.execute(
-            "SELECT id FROM platform.projects WHERE id=%s", (args.project_id,)
-        ).fetchone()
-        if not project:
-            print("KEY_CREATE=FAILED; project not found.")
-            return 1
-
-        if args.scopes:
-            scopes = [s.strip() for s in args.scopes.split(",") if s.strip()]
-        else:
-            scopes = ["public_read"] if args.create == "public" else ["service_read"]
-        allowed = {"public_read"} if args.create == "public" else {"service_read", "service_write"}
-        if not scopes or any(s not in allowed for s in scopes):
-            print("KEY_CREATE=FAILED; invalid scopes for credential kind.")
-            return 1
-        if args.create == "service" and "service_read" not in scopes:
-            print("KEY_CREATE=FAILED; service credentials must include service_read.")
-            return 1
-
-        prefix = "pub" if args.create == "public" else "svc"
-        credential_id = prefix + "_" + secrets.token_urlsafe(18)
-        secret = secrets.token_urlsafe(32) if args.create == "service" else None
-        digest = hashlib.sha256(secret.encode()).digest() if secret else None
-        conn.execute(
-            """INSERT INTO platform.api_credentials
-               (credential_id, project_id, credential_kind, secret_hash, scopes)
-               VALUES (%s, %s, %s, %s, %s)""",
-            (credential_id, args.project_id, args.create, digest, scopes),
+        expires_at = datetime.fromisoformat(args.expires_at) if args.expires_at else None
+        scopes = tuple(s.strip() for s in args.scopes.split(",") if s.strip()) if args.scopes else ()
+        issued = service.issue(
+            CredentialRequest(
+                project_id=args.project_id,
+                credential_kind=args.create,
+                scopes=scopes,
+                principal=principal,
+                name=args.name,
+                expires_at=expires_at,
+            ),
+            authorization_source="operator",
         )
-    if secret:
-        print("KEY_CREATE=OK; credential_id=" + credential_id)
-        print("KEY_SECRET=" + secret)
+    except CredentialNotFound as exc:
+        print(f"KEY_CREATE=FAILED; {exc}")
+        return 1
+    except CredentialDenied as exc:
+        print(f"KEY_CREATE=FAILED; {exc}")
+        return 1
+
+    if issued.secret:
+        print("KEY_CREATE=OK; credential_id=" + issued.credential_id)
+        print("KEY_SECRET=" + issued.secret)
         print("Store the secret in the trusted server's secret manager; it cannot be shown again.")
     else:
-        print("KEY_CREATE=OK; public_key=" + credential_id)
+        print("KEY_CREATE=OK; public_key=" + issued.credential_id)
     return 0
 
 

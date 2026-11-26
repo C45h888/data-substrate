@@ -36,6 +36,39 @@ class RecordingAudit:
 
 PROJECT_A = "01M71YVC337C0NQQ9FY8B3NH2H"
 PROJECT_B = "01M71YVC337C0NQQ9FY8B3NH2K"
+USER_ID = "00000000-0000-0000-0000-000000000001"
+
+
+class FakeLifecycleRepository:
+    def __init__(self):
+        self.projects = {}
+        self.memberships = {}
+        self.credentials = {}
+        self.events = []
+
+    def get_project(self, project_id):
+        return self.projects.get(project_id)
+
+    def get_active_membership(self, project_id, user_id):
+        return self.memberships.get((project_id, user_id))
+
+    def get_credential(self, credential_id):
+        return self.credentials.get(credential_id)
+
+    def create_credential(self, record):
+        self.credentials[record["credential_id"]] = record
+        return record
+
+    def revoke_credential(self, credential_id, principal):
+        row = self.credentials.get(credential_id)
+        if not row or row.get("status") != "active":
+            return False
+        row["status"] = "revoked"
+        row["revoked_at"] = "now"
+        return True
+
+    def record_event(self, event):
+        self.events.append(event)
 
 
 def setup_client():
@@ -59,6 +92,8 @@ def setup_client():
     )
     repo = FakeRepository()
     audit = RecordingAudit()
+    lifecycle = FakeLifecycleRepository()
+    lifecycle.memberships[(PROJECT_A, USER_ID)] = {"membership_role": "owner"}
     app = create_app(
         settings,
         repo,
@@ -66,6 +101,7 @@ def setup_client():
         private_key=private,
         public_key=public,
         audit=audit,
+        lifecycle_repository=lifecycle,
     )
     return TestClient(app), repo, public, private, audit
 
@@ -81,6 +117,8 @@ def active_row(credential_id, kind, secret_hash=None, project=PROJECT_A, scopes=
         "status": "active",
         "revoked_at": None,
         "scopes": scopes,
+        "owner_user_id": USER_ID,
+        "expires_at": None,
     }
 
 
@@ -423,7 +461,7 @@ def test_clock_skew_leeway_accepts_slightly_stale_token_and_rejects_old():
 def test_kid_overlap_old_and_new_kids_verify_and_jwks_publishes_both(tmp_path):
     import os
 
-    from keys import KeyStore
+    from keys.signing import KeyStore
 
     from app import create_app, Settings
 
@@ -443,13 +481,20 @@ def test_kid_overlap_old_and_new_kids_verify_and_jwks_publishes_both(tmp_path):
         issuer="https://api.888intelligence.org/broker", audience="hasura",
         private_key_file="unused", public_key_file="unused",
     )
-    from test_app import FakeRepository, RecordingAudit  # noqa: F401  (same module)
+    from test_app import (
+        FakeLifecycleRepository,
+        FakeRepository,
+        RecordingAudit,
+        USER_ID,
+    )
 
     repo = FakeRepository()
     audit = RecordingAudit()
+    lifecycle = FakeLifecycleRepository()
+    lifecycle.memberships[(PROJECT_A, USER_ID)] = {"membership_role": "owner"}
     app_client = TestClient(
         create_app(settings, repo, auth_verify=lambda _t: True,
-                   audit=audit, key_store=store)
+                   audit=audit, key_store=store, lifecycle_repository=lifecycle)
     )
     key_id = "pub_abcdefghijk1234"
     repo.rows[key_id] = active_row(key_id, "public")
@@ -476,7 +521,7 @@ def test_kid_overlap_old_and_new_kids_verify_and_jwks_publishes_both(tmp_path):
 def test_hot_reload_picks_up_new_kid_without_restart(tmp_path):
     import os
 
-    from keys import KeyStore
+    from keys.signing import KeyStore
 
     from app import create_app, Settings
 

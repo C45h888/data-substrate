@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -18,7 +19,12 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from keys import LEGACY_KID, KeyStore, key_dir_configured
+from keys.signing import LEGACY_KID, KeyStore, key_dir_configured
+from keys.errors import CredentialDenied, CredentialNotFound
+from keys.policy import validate_credential_row
+from keys.models import CredentialPrincipal, CredentialRequest
+from keys.repository import PostgresKeyLifecycleRepository
+from keys.service import KeyLifecycleService
 from ratelimit import ExchangeLimiters
 from tokens import (
     HASURA_CLAIMS,
@@ -140,7 +146,7 @@ class PostgresCredentialRepository:
             return conn.execute(
                 """
                 SELECT credential_id, project_id, credential_kind, secret_hash,
-                       status, revoked_at, scopes
+                       status, revoked_at, scopes, expires_at, owner_user_id
                 FROM platform.api_credentials
                 WHERE credential_id = %s
                 """,
@@ -152,6 +158,14 @@ class ExchangeBody(BaseModel):
     key_id: str = Field(min_length=12, max_length=80, pattern=r"^(pub|svc)_[A-Za-z0-9_-]+$")
     key_secret: str | None = Field(default=None, min_length=32, max_length=160)
     scope: str | None = Field(default=None, min_length=3, max_length=32, pattern=r"^[a-z_]+$")
+
+
+class IssueCredentialBody(BaseModel):
+    project_id: str = Field(min_length=26, max_length=26)
+    credential_kind: str
+    scopes: list[str] | None = None
+    name: str | None = Field(default=None, max_length=120)
+    expires_at: str | None = None
 
 
 class _Signer(Protocol):
@@ -180,7 +194,7 @@ class _LegacySigner:
         return {LEGACY_KID: self._public}
 
     def jwks(self) -> dict:
-        from keys import _public_to_jwk
+        from keys.signing import _public_to_jwk
 
         return {"keys": [_public_to_jwk(self._public, LEGACY_KID)]}
 
@@ -217,9 +231,13 @@ def create_app(
     public_key: str | None = None,
     audit: DecisionAudit | None = None,
     key_store: KeyStore | None = None,
+    lifecycle_repository=None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     repository = repository or PostgresCredentialRepository(settings.database_url)
+    lifecycle_repository = lifecycle_repository or PostgresKeyLifecycleRepository(
+        settings.database_url
+    )
     audit = audit or PostgresDecisionAudit(settings.database_url)
     if key_store is not None:
         signer: _Signer = _StoreSigner(key_store)
@@ -252,6 +270,7 @@ def create_app(
     auth_verify = auth_verify or verify_nhost_token
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     limiters = ExchangeLimiters()
+    key_service = KeyLifecycleService(lifecycle_repository)
 
     def denied(detail: str, **context: Any) -> Unauthorized:
         audit.record("denied", detail=detail, **context)
@@ -312,6 +331,61 @@ def create_app(
             "token_type": "Bearer",
             "expires_in": settings.token_ttl_seconds,
             "role": role,
+        }
+
+    @app.post("/v1/credentials")
+    def issue_credential(body: IssueCredentialBody, request: Request):
+        authorization = request.headers.get("Authorization", "")
+        if not authorization.startswith("Bearer "):
+            raise Unauthorized
+        token = authorization[7:].strip()
+        if not token:
+            raise Unauthorized
+        try:
+            verified = auth_verify(token)
+        except Unavailable:
+            raise
+        except Exception as exc:
+            raise Unavailable from exc
+        if not verified:
+            raise Unauthorized
+        claims = _decode_unverified(token)
+        hasura = claims.get(HASURA_CLAIMS, {})
+        if isinstance(hasura, str):
+            try:
+                hasura = json.loads(hasura)
+            except json.JSONDecodeError:
+                raise Unauthorized
+        if not isinstance(hasura, dict):
+            raise Unauthorized
+        user_id = hasura.get("x-hasura-user-id") or claims.get("sub")
+        if not isinstance(user_id, str):
+            raise Unauthorized
+        try:
+            expires_at = (
+                datetime.fromisoformat(body.expires_at.replace("Z", "+00:00"))
+                if body.expires_at
+                else None
+            )
+            issued = key_service.issue(
+                CredentialRequest(
+                    project_id=body.project_id,
+                    credential_kind=body.credential_kind,
+                    scopes=tuple(body.scopes or ()),
+                    principal=CredentialPrincipal(user_id, "owner"),
+                    name=body.name,
+                    expires_at=expires_at,
+                ),
+                authorization_source="nhost_jwt",
+            )
+        except (CredentialDenied, CredentialNotFound) as exc:
+            audit.record("denied", detail=str(exc))
+            raise Unauthorized from exc
+        except Exception as exc:
+            raise Unavailable from exc
+        return {
+            "credential_id": issued.credential_id,
+            "secret": issued.secret,
         }
 
     @app.post("/internal/hasura-auth")
@@ -381,11 +455,16 @@ def create_app(
 
         credential_id = claims["sub"]
         row = repository.get(credential_id)
+        if row and row.get("credential_id"):
+            credential_id = row["credential_id"]
         try:
             check_credential_active(row)
+            validate_credential_row(row)
+            key_service.validate_runtime_membership(row)
             assert row is not None
             session = authorize_hook_token(claims, row, headers, audience=settings.audience)
         except TokenDenied as exc:
+            exc.context.setdefault("credential_id", credential_id)
             raise denied(
                 exc.detail,
                 credential_id=exc.context.get("credential_id", credential_id),

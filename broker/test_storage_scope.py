@@ -26,6 +26,11 @@ def test_storage_metadata_grants_user_role_only():
 
 
 def test_broker_mints_no_storage_claims():
-    for module in ("tokens.py", "app.py", "keys.py", "ratelimit.py"):
-        src = (ROOT / "broker" / module).read_text()
+    for path in (
+        ROOT / "broker" / "tokens.py",
+        ROOT / "broker" / "app.py",
+        ROOT / "broker" / "ratelimit.py",
+        *(ROOT / "broker" / "keys").glob("*.py"),
+    ):
+        src = path.read_text()
         assert "storage" not in src.lower(), f"broker/{module} references storage"
