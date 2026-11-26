@@ -388,6 +388,51 @@ def create_app(
             "secret": issued.secret,
         }
 
+    def _authorized_user_id(request: Request) -> str:
+        authorization = request.headers.get("Authorization", "")
+        if not authorization.startswith("Bearer "):
+            raise Unauthorized
+        token = authorization[7:].strip()
+        if not token:
+            raise Unauthorized
+        try:
+            verified = auth_verify(token)
+        except Unavailable:
+            raise
+        except Exception as exc:
+            raise Unavailable from exc
+        if not verified:
+            raise Unauthorized
+        claims = _decode_unverified(token)
+        hasura = claims.get(HASURA_CLAIMS, {})
+        if isinstance(hasura, str):
+            try:
+                hasura = json.loads(hasura)
+            except json.JSONDecodeError:
+                raise Unauthorized
+        if not isinstance(hasura, dict):
+            raise Unauthorized
+        user_id = hasura.get("x-hasura-user-id") or claims.get("sub")
+        if not isinstance(user_id, str):
+            raise Unauthorized
+        return user_id
+
+    @app.delete("/v1/credentials/{credential_id}")
+    def revoke_credential(credential_id: str, request: Request):
+        user_id = _authorized_user_id(request)
+        try:
+            key_service.revoke(
+                credential_id,
+                CredentialPrincipal(user_id, "owner"),
+                authorization_source="nhost_jwt",
+            )
+        except (CredentialDenied, CredentialNotFound) as exc:
+            audit.record("denied", detail=str(exc), credential_id=credential_id)
+            raise Unauthorized from exc
+        except Exception as exc:
+            raise Unavailable from exc
+        return {"credential_id": credential_id, "status": "revoked"}
+
     @app.post("/internal/hasura-auth")
     def hasura_auth(payload: dict[str, Any]):
         raw_headers = payload.get("headers", {})

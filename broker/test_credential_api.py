@@ -183,3 +183,41 @@ def test_invalid_scope_is_denied():
     )
     assert response.status_code == 401
     assert any(event["detail"] == "service_requires_service_read" for event in audit.events)
+
+
+def test_owner_can_revoke_issued_credential():
+    client, _repo, lifecycle, _audit, _private = setup_client()
+    issued = client.post(
+        "/v1/credentials",
+        headers=auth_headers(nhost_token()),
+        json={"project_id": PROJECT_ID, "credential_kind": "service"},
+    ).json()
+    response = client.delete(
+        f"/v1/credentials/{issued['credential_id']}",
+        headers=auth_headers(nhost_token()),
+    )
+    assert response.status_code == 200
+    assert lifecycle.credentials[issued["credential_id"]]["status"] == "revoked"
+    assert any(event["event"] == "revoked" for event in lifecycle.events)
+
+
+def test_member_cannot_revoke_credential():
+    client, _repo, lifecycle, audit, _private = setup_client(membership_role="member")
+    issued = client.post(
+        "/v1/credentials",
+        headers=auth_headers(nhost_token(USER_ID)),
+        json={"project_id": PROJECT_ID, "credential_kind": "service"},
+    )
+    assert issued.status_code == 401
+    credential_id = "svc_abcdefghijk1234"
+    lifecycle.credentials[credential_id] = {
+        "credential_id": credential_id,
+        "project_id": PROJECT_ID,
+        "status": "active",
+    }
+    response = client.delete(
+        f"/v1/credentials/{credential_id}",
+        headers=auth_headers(nhost_token()),
+    )
+    assert response.status_code == 401
+    assert lifecycle.credentials[credential_id]["status"] == "active"

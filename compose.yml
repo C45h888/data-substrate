@@ -164,6 +164,49 @@ services:
         max-file: "3"
     networks:
       - nhost-kamesh-net
+  auth-simulator:
+    build:
+      context: ./simulation
+    container_name: nhost-kamesh-auth-simulator-1
+    restart: "no"
+    environment:
+      SIM_BROKER_BASE_URL: http://credential-broker:8000
+      SIM_HASURA_GRAPHQL_URL: http://graphql:8080/v1/graphql
+      SIM_AUTH_BASE_URL: http://auth:4000/v1
+      SIM_DATABASE_DSN: postgresql://${HASURA_ADMIN_USER}:${HASURA_ADMIN_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      SIM_PROJECT_ID: ${SIM_PROJECT_ID:-01M71YVC337C0NQQ9FY8B3NH2H}
+      SIM_OWNER_EMAIL: ${SIM_OWNER_EMAIL}
+      SIM_OWNER_PASSWORD: ${SIM_OWNER_PASSWORD}
+      SIM_MEMBER_EMAIL: ${SIM_MEMBER_EMAIL:-}
+      SIM_MEMBER_PASSWORD: ${SIM_MEMBER_PASSWORD:-}
+      SIM_HASURA_ADMIN_SECRET: ${SIM_HASURA_ADMIN_SECRET:-}
+      SIM_BROKER_DOWN_TEST: ${SIM_BROKER_DOWN_TEST:-false}
+    user: "10003:10003"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    cpus: 0.25
+    depends_on:
+      postgres:
+        condition: service_healthy
+      graphql:
+        condition: service_healthy
+      credential-broker:
+        condition: service_healthy
+      auth:
+        condition: service_started
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+    networks:
+      - nhost-kamesh-net
 networks:
   nhost-kamesh-net:
     name: nhost-kamesh-net
