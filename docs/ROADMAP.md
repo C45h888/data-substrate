@@ -33,8 +33,15 @@ is read-only except where the owner explicitly approved a change (mail fix, UFW 
 - [ ] Rebind services to VPN IP (owner-approved compose change):
       add `10.9.0.1:5434:5432`, `10.9.0.1:8082:8080`, `10.9.0.1:4000:4000`
       mappings (KEEP loopback mappings). Only valid while wg0 exists.
-- [ ] pg_hba: `hostssl appdb all 10.9.0.0/24 scram-sha-256` + `pg_reload_conf`
+- [x] pg_hba: `host appdb all 10.9.0.0/24 scram-sha-256` + `pg_reload_conf`
       (no restart needed). Rationale logged: WG is the encryption layer; no PG-TLS.
+      VERIFIED LIVE 2026-11-26: rule is `host` (not `hostssl`), `SHOW ssl` = off,
+      and the published-port path (127.0.0.1:5434 → bridge gateway) matches the
+      `host all all all scram-sha-256` catch-all — wrong-password probe returned
+      "password authentication failed", proving auth is enforced on the app path.
+      An earlier draft of this line said `hostssl`, which would have refused all
+      connections since the server has no TLS configured; the live host never
+      carried that text.
 - [ ] Prove from laptop: psql to 10.9.0.1:5434, GraphQL + Auth over 10.9.0.1.
 - [ ] Public probe: nothing new reachable (only pre-existing 80/443/25/465/587/993/8080).
 
